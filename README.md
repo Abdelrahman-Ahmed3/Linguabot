@@ -4,7 +4,24 @@ LinguaBot is a Discord bot I made to help increase activity in the [Linguazad co
 
 It has streaks for weekly tasks, sort of like Duolingo, but weekly instead of daily. I wanted people to have a reason to keep coming back without feeling like they have to show up every single day. I think a daily streak could end up being demotivating.
 
-The goal is to help members stay active and make the learning experience better. It's just been deployed, so I'm still waiting to see how much it helps with retention.
+## Impact on community activity
+
+I introduced the points and rewards system on October 2, 2026. After 11 weeks, I compared learner activity against the 11 weeks immediately preceding its introduction.
+
+| Metric | Before | After | Change |
+|---|---:|---:|---:|
+| Total learner messages | 71 | 125 | +76% |
+| Average weekly learner messages | 6.5 | 11.4 | +76% |
+| Average messages per active learner | 10.1 | 25 | +146% |
+| Messages from learners active in both periods | 54 | 106 | +96% |
+
+![VIP learner activity before and after the points system launched](docs/activity/vip-averages.png)
+
+Three of the four returning learners increased their activity, with two more than tripling their message counts.
+
+![Message counts before and after launch for five anonymous learners](docs/activity/learners-anonymous.png)
+
+The comparison excludes automated messages, staff contributions and non-VIP activity. Participation varied between the two periods, so these results are encouraging but don't establish causation.
 
 ## What it does
 
