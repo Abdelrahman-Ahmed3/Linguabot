@@ -487,7 +487,8 @@ def award_forum_task(transaction, user_ref, thread_ref, claim, reward_units, on_
     # The points, streak, shield and thread claim either all save, or none do.
     transaction.set(user_ref, changes, merge=True)
     transaction.create(thread_ref, claim)
-    return {'state': state, 'events': events, 'bonus_streak': bonus_streak, 'points': points}
+    return {'state': state, 'events': events, 'bonus_streak': bonus_streak,
+            'points': points, 'total': data.get('points', 0) + points}
 
 
 def streak_event_text(events):
@@ -543,6 +544,19 @@ async def send_points_message(user, points, activity, sorted_data, show_streak=F
     except discord.Forbidden:
         await log(f"Could not DM {user.mention} about their points. They might have DMs disabled.")
 
+def points_summary(points, total):
+    action = "awarded" if points >= 0 else "removed"
+    return f"{abs(points)} points {action}. Was {total - points}, now {total}."
+
+
+def change_points(user, points, **fields):
+    fields["points"] = firestore.Increment(points)
+    result = db.collection(users_collection).document(str(user.id)).update(fields)
+    # Firestore returns the new balance from the increment, even if another award follows.
+    total = result.transform_results[0].integer_value
+    return points_summary(points, total)
+
+
 async def handle_writing(message:discord.Message, user_data: dict, points:int = text_points, emoji:str = text_points_emoji,
                          min_length: int = min_written_length, check_last_sent_time:bool = True, tag:str = None, alone:bool = True,
                          admin_approved:bool = False):
@@ -563,16 +577,13 @@ async def handle_writing(message:discord.Message, user_data: dict, points:int = 
                 if not alone:
                     return points
                 return await reward_forum_task(message, tag, 1)
-            changes = {'points': firestore.Increment(points)}
-            if not tag:
-                changes['last_writing_date'] = str(today())
-            db.collection(users_collection).document(str(message.author.id)).update(changes)
+            summary = change_points(message.author, points, last_writing_date=str(today()))
             await message.add_reaction(emoji)
             sorted_data = await update_leaderboard()
             activity = f"🎉 {tag.title()} Completed" if tag else "📝 Writing Completed"
             await send_points_message(message.author, points, activity, sorted_data, show_streak=bool(tag))
             await log(
-                f"Valid Message detected in {message.channel.mention} from {message.author.mention}, points awarded: {points}")
+                f"Valid Message detected in {message.channel.mention} from {message.author.mention}. {summary}")
             return points
 
         elif message.attachments:
@@ -583,15 +594,12 @@ async def handle_writing(message:discord.Message, user_data: dict, points:int = 
                         if not alone:
                             return points
                         return await reward_forum_task(message, tag, 1)
-                    changes = {'points': firestore.Increment(points)}
-                    if not tag:
-                        changes['last_writing_date'] = str(today())
-                    db.collection(users_collection).document(str(message.author.id)).update(changes)
+                    summary = change_points(message.author, points, last_writing_date=str(today()))
                     await message.add_reaction(emoji)  # adds the text points emoji
                     sorted_data = await update_leaderboard()
                     activity = f"🎉 {tag.title()} Completed" if tag else "🖼️ Image Submission Completed"
                     await send_points_message(message.author, points, activity, sorted_data, show_streak=bool(tag))
-                    await log(f"Image detected in {message.channel.mention} by {message.author.mention}, points awarded: {points}")
+                    await log(f"Image detected in {message.channel.mention} by {message.author.mention}. {summary}")
                     return points
     else:
         await log(f"Message Detected in {message.channel.mention} from {message.author.mention}, but they already wrote one today. Points awarded: Zero")
@@ -617,16 +625,13 @@ async def handle_speaking(message:discord.Message, user_data: dict, points:int =
                     if not alone:
                         return points
                     return await reward_forum_task(message, tag, 1)
-                changes = {'points': firestore.Increment(points)}
-                if not tag:
-                    changes['last_speaking_date'] = str(today())
-                db.collection(users_collection).document(str(message.author.id)).update(changes)
+                summary = change_points(message.author, points, last_speaking_date=str(today()))
                 await message.add_reaction(emoji)  # adds the voice points emoji
                 sorted_data = await update_leaderboard()
                 activity = f"🎉 {tag.title()} Completed" if tag else "🎤 Speaking Completed"
                 await send_points_message(message.author, points, activity, sorted_data, show_streak=bool(tag))
                 await log(
-                    f"{message.author.mention} sent a voice message in {message.channel.mention}, points awarded: {points}")
+                    f"{message.author.mention} sent a voice message in {message.channel.mention}. {summary}")
                 return points
 
             elif attachment.is_voice_message():
@@ -684,61 +689,50 @@ async def handle_dictation(message:discord.Message, admin_approved:bool = False)
             admin_approved
             or voice_attachment.duration >= min_dictation_voice_length
     ):
-        db.collection(users_collection).document(str(message.author.id)).update({
-            'points': firestore.Increment(voice_points)
-        })
+        summary = change_points(message.author, voice_points)
         awarded_points += voice_points
         await message.add_reaction(voice_points_emoji)
         sorted_data = await update_leaderboard()
         await send_points_message(message.author, voice_points, "🎧 Voice Dictation Completed", sorted_data)
         await log(
-            f"{message.author.mention} submitted voice dictation in {message.channel.mention}, points awarded: {voice_points}")
+            f"{message.author.mention} submitted voice dictation in {message.channel.mention}. {summary}")
 
     if ((len(message.content) >= min_dictation_length or admin_approved)
             and not (admin_approved and has_voice_message(message))): # Skip writing rewards for admin-approved voice submissions.
-        db.collection(users_collection).document(str(message.author.id)).update({
-            'points': firestore.Increment(text_points),
-            'last_writing_date': str(today())
-        })
+        summary = change_points(message.author, text_points, last_writing_date=str(today()))
         awarded_points += text_points
         await message.add_reaction(text_points_emoji)
         sorted_data = await update_leaderboard()
         await send_points_message(message.author, text_points, "✍️ Written Dictation Completed", sorted_data)
         await log(
-            f"{message.author.mention} submitted written dictation in {message.channel.mention}, points awarded: {text_points}")
+            f"{message.author.mention} submitted written dictation in {message.channel.mention}. {summary}")
     return awarded_points
 
 async def handle_vip_question(message:discord.Message):
-    db.collection(users_collection).document(str(message.author.id)).update({
-        'points': firestore.Increment(vip_question_points)
-    })
+    summary = change_points(message.author, vip_question_points)
     await message.add_reaction(vip_question_emoji)
     await update_leaderboard()
-    await log(f"{message.author.mention} submitted a vip question in {message.channel.mention}, points awarded: {vip_question_points}")
+    await log(f"{message.author.mention} submitted a vip question in {message.channel.mention}. {summary}")
     return vip_question_points
 
 async def handle_phrase_of_the_week(message:discord.Message):
-    db.collection(users_collection).document(str(message.author.id)).update({
-        'points': firestore.Increment(phrase_of_the_week_points)
-    })
+    summary = change_points(message.author, phrase_of_the_week_points)
     await message.add_reaction(phrase_of_the_week_emoji)
     await update_leaderboard()
-    await log(f"{message.author.mention} submitted a message in {message.channel.mention}, points awarded: {phrase_of_the_week_points}")
+    await log(f"{message.author.mention} submitted a message in {message.channel.mention}. {summary}")
     return phrase_of_the_week_points
 
 
 async def handle_recommendation(message:discord.Message):
-    db.collection(users_collection).document(str(message.author.id)).update({
-        'points': firestore.Increment(recommendation_points)
-    })
+    summary = change_points(message.author, recommendation_points)
     await message.add_reaction(recommendation_emoji)
     await update_leaderboard()
-    await log(f"{message.author.mention} posted a recommendation in {message.channel.mention}, points awarded: {recommendation_points}")
+    await log(f"{message.author.mention} posted a recommendation in {message.channel.mention}. {summary}")
     return recommendation_points
 
 
 async def reward_forum_task(message, tag, reward_units, base_points=worksheet_points,
-                            emoji=None, activity=None):
+                            emoji=None, activity=None, claim_id=None):
     """Save one task, even when both writing and speaking earned points."""
     if emoji is None:
         emoji = worksheet_points_emojis
@@ -753,7 +747,9 @@ async def reward_forum_task(message, tag, reward_units, base_points=worksheet_po
         'awarded_at': str(award_date),
     }
     user_ref = db.collection(users_collection).document(str(message.author.id))
-    thread_ref = db.collection(threads_collection).document(str(message.channel.id))
+    if claim_id is None:
+        claim_id = str(message.channel.id)
+    thread_ref = db.collection(threads_collection).document(claim_id)
     result = award_forum_task(db.transaction(), user_ref, thread_ref, claim,
                               reward_units, award_date, base_points)
     if result is None:
@@ -762,8 +758,9 @@ async def reward_forum_task(message, tag, reward_units, base_points=worksheet_po
     sorted_data = await update_leaderboard()
     await send_points_message(message.author, result['points'], activity, sorted_data,
                               show_streak=True, streak_events=result['events'])
-    await log(f"{message.author.mention} sent a task in {message.channel.mention}, "
-              f"points awarded: {result['points']}. {streak_event_text(result['events'])}")
+    summary = points_summary(result['points'], result['total'])
+    await log(f"{message.author.mention} sent a task in {message.channel.mention}. "
+              f"{summary} {streak_event_text(result['events'])}")
     return result['points']
 
 
@@ -793,11 +790,15 @@ async def handle_message(message:discord.Message, user_data: dict, voice_points:
         return await reward_forum_task(message, tag, reward_units)
     return awarded_points
 
-async def handle_forum_task(message: discord.Message, user_data: dict, admin_approved: bool = False):
+async def handle_forum_task(message: discord.Message, user_data: dict, admin_approved: bool = False,
+                            forum_task_type: Choice[str] = None):
     """Route forum tags and return awarded points; approval keeps thread claims intact."""
     channel = message.channel
     if not isinstance(channel, discord.Thread) or channel.parent_id != config.get("task_forum_id"):
-        raise ValueError("For Forum Task, choose a message in the configured task forum.")
+        if not admin_approved or forum_task_type is None:
+            raise ValueError("For messages outside the task forum, select forum_task_type.")
+        # A regular channel can contain many separate submissions.
+        return await reward_forum_task(message, forum_task_type.name, 1, claim_id=f"message_{message.id}")
 
     if is_thread_claimed(channel.id):
         await log(f"Follow up message sent in {channel.mention} by {message.author.mention}")
@@ -927,11 +928,9 @@ async def leaderboard(interaction: discord.Interaction):
 @bot.tree.command(name="add_points", description="adds points to a user", guild=get_guild()) #command for adding points
 @discord.app_commands.checks.has_permissions(administrator=True)
 async def add_points(interaction: discord.Interaction, user: discord.User, points: int):
-    db.collection(users_collection).document(str(user.id)).update({
-        'points': firestore.Increment(points)
-    })
-    await interaction.response.send_message(f"{points} points added to {user.mention}", ephemeral=True)
-    await log(f"{points} points added to {user.mention}")
+    summary = change_points(user, points)
+    await interaction.response.send_message(f"{user.mention} {summary}", ephemeral=True)
+    await log(f"{user.mention} {summary}")
     sorted_data = await update_leaderboard()
     if points > 0:
         await send_points_message(user, points, "🪙 Points Added", sorted_data)
@@ -940,11 +939,9 @@ async def add_points(interaction: discord.Interaction, user: discord.User, point
 @bot.tree.command(name="remove_points", description="removes points from a user", guild=get_guild()) #command for removing points
 @discord.app_commands.checks.has_permissions(administrator=True)
 async def remove_points(interaction: discord.Interaction, user: discord.User, points: int):
-    db.collection(users_collection).document(str(user.id)).update({
-        'points': firestore.Increment(-points)
-    })
-    await interaction.response.send_message(f"{points} points removed from {user.mention}", ephemeral=True)
-    await log(f"{points} points removed from {user.mention}")
+    summary = change_points(user, -points)
+    await interaction.response.send_message(f"{user.mention} {summary}", ephemeral=True)
+    await log(f"{user.mention} {summary}")
     await update_leaderboard()
 
 @firestore.transactional
@@ -1123,7 +1120,12 @@ async def reset_date(interaction: discord.Interaction, user: discord.Member, dat
     Choice(name=f"Phrase Of The Week", value="phrase_of_the_week"),
     Choice(name="Recommendation", value="recommendation"),
 ])
-async def award_submission(interaction: discord.Interaction, message_link: str, task_type: Choice[str]):
+@app_commands.describe(forum_task_type="Only needed for Forum Task messages outside the task forum")
+@app_commands.choices(forum_task_type=[
+    Choice(name=name.title(), value=name) for name in task_forum_ids
+])
+async def award_submission(interaction: discord.Interaction, message_link: str, task_type: Choice[str],
+                           forum_task_type: Choice[str] = None):
     await interaction.response.defer(ephemeral=True)
     award_started = False
     try:
@@ -1138,8 +1140,9 @@ async def award_submission(interaction: discord.Interaction, message_link: str, 
 
         award_started = True
         if task_type.value == "forum_task":
-            awarded_points = await handle_forum_task(message, user_data, admin_approved=True)
-            skip_reason = "This forum thread has already been rewarded."
+            awarded_points = await handle_forum_task(message, user_data, admin_approved=True,
+                                                     forum_task_type=forum_task_type)
+            skip_reason = "This submission has already been rewarded."
         elif task_type.value == "dictation":
             awarded_points = await handle_dictation(message, admin_approved=True)
             skip_reason = "No dictation reward was awarded."
@@ -1172,8 +1175,8 @@ async def award_submission(interaction: discord.Interaction, message_link: str, 
                 ephemeral=True,
             )
             await log(
-                f"{interaction.user.mention} approved {message.jump_url} as {task_type.name}; "
-                f"{message.author.mention} received {awarded_points} points"
+                f"{interaction.user.mention} approved {message.jump_url} as {task_type.name} "
+                f"for {message.author.mention}"
             )
         else:
             await interaction.followup.send(f"No points awarded. {skip_reason}", ephemeral=True)

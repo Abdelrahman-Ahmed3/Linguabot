@@ -18,7 +18,7 @@ def load_functions(namespace):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     names = {
         "load_config", "check_user", "initialize_user", "missing_user_defaults", "configure", "handle_phrase_of_the_week",
-        "on_message", "award_submission",
+        "on_message", "award_submission", "change_points", "points_summary",
     }
     nodes = []
     for node in tree.body:
@@ -66,7 +66,9 @@ class PhraseOfTheWeekTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_automatic_submission_awards_five_points(self):
+        self.doc.update.return_value.transform_results = [SimpleNamespace(integer_value=15)]
         await self.ns["on_message"](self.message)
+        self.assertIn("5 points awarded. Was 10, now 15.", self.ns["log"].call_args.args[0])
         self.db.collection.assert_called_with("users")
         self.db.collection.return_value.document.assert_called_with("42")
         self.doc.update.assert_called_once_with({"points": ("increment", 5)})

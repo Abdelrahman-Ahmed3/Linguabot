@@ -33,6 +33,8 @@ class FakeDocument:
         transaction = self.database.transaction()
         transaction.set(self, fields, merge=True)
         transaction.commit()
+        total = self.database.records[self.key].get('points', 0)
+        return SimpleNamespace(transform_results=[SimpleNamespace(integer_value=total)])
 
 
 class FakeTransaction:
@@ -177,6 +179,45 @@ class BotStreakTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['streak'], 2)
         self.assertEqual(state['streak_shields'], 1)
         self.assertIn('thread_submissions/202', self.db.records)
+
+    async def test_manual_points_logs(self):
+        interaction = MagicMock(response=AsyncMock())
+        user = self.message().author
+        self.db.records['users/42'] = {'points': 10}
+        await self.bot['add_points'](interaction, user, 5)
+        self.bot['log'].assert_awaited_with('<@42> 5 points awarded. Was 10, now 15.')
+        await self.bot['remove_points'](interaction, user, 3)
+        self.bot['log'].assert_awaited_with('<@42> 3 points removed. Was 15, now 12.')
+
+    async def test_manual_forum_award_outside_forum_is_per_message(self):
+        message = self.message(text='', voice=True)
+        message.channel = SimpleNamespace(id=300, name='chat', mention='<#300>')
+        message.id = 301
+        message.guild = SimpleNamespace(id=1)
+        message.jump_url = 'https://discord.com/channels/1/300/301'
+        self.bot['fetch_submission_message'] = AsyncMock(return_value=message)
+        self.bot['check_user'] = AsyncMock(return_value={})
+        interaction = MagicMock(guild=message.guild, response=AsyncMock(), followup=AsyncMock())
+        award = self.bot['award_submission']
+        task = Choice(name='Forum Task', value='forum_task')
+        await award(interaction, message.jump_url, task)
+        self.assertIn('forum_task_type', interaction.followup.send.call_args.args[0])
+        self.assertFalse(self.db.records)
+
+        await award(interaction, message.jump_url, task, Choice(name='Retell', value='retell'))
+        self.assertEqual(self.db.records['thread_submissions/message_301']['tag'], 'Retell')
+        await award(interaction, message.jump_url, task, Choice(name='Vocab', value='vocab'))
+        self.assertEqual(self.db.records['users/42']['points'], 20)
+        message.id = 302
+        message.jump_url = 'https://discord.com/channels/1/300/302'
+        await award(interaction, message.jump_url, task, Choice(name='Vocab', value='vocab'))
+        self.assertEqual(self.db.records['users/42']['points'], 42)  # 20 plus 22 with streak
+        self.assertIn('22 points awarded. Was 20, now 42.', self.bot['log'].call_args_list[-2].args[0])
+
+    async def test_forum_tag_takes_priority_over_dropdown(self):
+        await self.bot['handle_forum_task'](self.message(), {}, admin_approved=True,
+                                            forum_task_type=Choice(name='Retell', value='retell'))
+        self.assertEqual(self.db.records['thread_submissions/200']['tag'], 'Task')
 
     async def test_duplicate_thread_cannot_award_points_or_shield(self):
         await self.award(1, 200)

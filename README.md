@@ -87,7 +87,7 @@ These commands require Discord Administrator permission. Members earn points thr
 | `/set_streak_field` | Sets a streak count, anchor date, latest task date, shield balance, or processed period with validation. |
 | `/set_streak` | Sets the streak count; zero clears its dates and shield. Starting an inactive streak marks today's period complete. |
 | `/reset_date` | Resets a user's saved daily writing or speaking activity date. Use `/set_streak_field` for streak dates. |
-| `/award_submission` | Manually checks and rewards a submission using its message link and activity type. |
+| `/award_submission` | For a Forum Task outside the task forum, select `forum_task_type` too. Inside the forum, the post's tags determine the reward. Each outside message or forum thread can earn a forum reward once. |
 
 ## Running your own copy
 
