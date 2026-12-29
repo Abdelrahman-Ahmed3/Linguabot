@@ -218,16 +218,40 @@ class BotStreakTests(unittest.IsolatedAsyncioTestCase):
         self.bot['fetch_submission_message'] = AsyncMock(return_value=message)
         interaction = MagicMock(guild=message.guild, response=AsyncMock(), followup=AsyncMock())
         undo = self.bot['undo_submission']
+        recipient = AsyncMock()
+        self.bot['bot'].get_user.return_value = recipient
         for invalid in ['https://discord.com/channels/2/200/1200', 'https://discord.com/channels/1/201/1200']:
             await undo(interaction, invalid)
             self.assertEqual(self.db.records['users/42']['points'], 37)
         self.bot['update_leaderboard'].reset_mock()
-        await undo(interaction, 'https://discord.com/channels/1/200/1200')
+        recipient.send.assert_not_awaited()
+        link = 'https://discord.com/channels/1/200/1200'
+        await undo(interaction, link, reason="Please include the full recording.")
+        self.bot['bot'].get_user.assert_called_once_with(42)
+        recipient.send.assert_awaited_once()
+        notice = recipient.send.await_args.kwargs['embed']
+        self.assertIn(link, notice.description)
+        self.assertIn('25 points', notice.description)
+        self.assertEqual(notice.fields[0].value, "Please include the full recording.")
         self.assertEqual(self.db.records['users/42']['points'], 12)
         self.assertEqual(self.db.records['users/42']['last_writing_date'], '2026-09-10')
         self.assertEqual(message.remove_reaction.await_count, 2)
         self.bot['update_leaderboard'].assert_awaited_once()
         self.assertIn('25', interaction.followup.send.call_args.args[0])
+
+    async def test_undo_without_reason_survives_closed_dms(self):
+        await self.award(1, 200)
+        message = self.message(200)
+        self.bot['fetch_submission_message'] = AsyncMock(return_value=message)
+        self.bot['bot'].get_user.return_value = None
+        recipient = self.bot['bot'].fetch_user.return_value
+        recipient.send.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'Closed DMs')
+        interaction = MagicMock(guild=message.guild, response=AsyncMock(), followup=AsyncMock())
+        await self.bot['undo_submission'](interaction, 'https://discord.com/channels/1/200/1200')
+        self.assertFalse(recipient.send.await_args.kwargs['embed'].fields)
+        self.assertIn("couldn't DM", interaction.followup.send.await_args.args[0])
+        self.assertEqual(self.db.records['users/42']['points'], 0)
+        message.remove_reaction.assert_awaited_once()
 
     async def test_undo_speaking_reopens_daily_slot(self):
         message = self.message(200, voice=True)

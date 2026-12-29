@@ -1182,7 +1182,9 @@ def reverse_submission(transaction, guild_id, channel_id, message_id):
 
 @bot.tree.command(name="undo_submission", description="Reverse all rewards for a submission by message link", guild=get_guild())
 @discord.app_commands.checks.has_permissions(administrator=True)
-async def undo_submission(interaction: discord.Interaction, message_link: str):
+@app_commands.describe(reason="Optional explanation sent privately to the submitter")
+async def undo_submission(interaction: discord.Interaction, message_link: str,
+                          reason: discord.app_commands.Range[str, 1, 1000] = None):
     await interaction.response.defer(ephemeral=True)
     try:
         guild_id, channel_id, message_id = submission_ids(message_link)
@@ -1198,6 +1200,21 @@ async def undo_submission(interaction: discord.Interaction, message_link: str):
         return
 
     summary = f"Undid submission for <@{receipt['user_id']}>. Removed **{receipt['points']}** points."
+    url = f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+    notice = discord.Embed(
+        title="Submission reward reversed",
+        description=f"An admin removed **{receipt['points']} points** for [your submission]({url}).",
+        color=0xe59a36,
+    )
+    if reason and reason.strip():
+        notice.add_field(name="Reason", value=reason.strip(), inline=False)
+    try:
+        recipient = bot.get_user(receipt['user_id']) or await bot.fetch_user(receipt['user_id'])
+        await recipient.send(embed=notice)
+        summary += " DM sent."
+    except discord.HTTPException:
+        summary += " I couldn't DM the submitter."
+
     warnings = []
     try:
         message = await fetch_submission_message(message_link)
@@ -1213,7 +1230,7 @@ async def undo_submission(interaction: discord.Interaction, message_link: str):
         logging.exception("Leaderboard refresh failed after undo")
         warnings.append("Run /leaderboard to refresh the standings.")
     await interaction.followup.send(" ".join([summary, *warnings]), ephemeral=True)
-    await log(f"{interaction.user.mention} reversed https://discord.com/channels/{guild_id}/{channel_id}/{message_id}. {summary}")
+    await log(f"{interaction.user.mention} reversed {url}. {summary}")
 
 
 @bot.tree.command(name="award_submission", description="Award the submission of a certain user", guild=get_guild())

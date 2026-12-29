@@ -90,6 +90,8 @@ These commands require Discord Administrator permission. Members earn points thr
 | `/award_submission` | For a Forum Task outside the task forum, select `forum_task_type` too. Inside the forum, the post's tags determine the reward. Each outside message or forum thread can earn a forum reward once. |
 | `/undo_submission` | Admins can paste the original message link to reverse all recorded rewards for that message, including bonuses. The bot restores affected daily dates, streaks and shields, releases the forum claim, removes reward reactions and refreshes the leaderboard. |
 
+After a successful undo, the bot DMs the submitter with the submission link, points removed and optional `reason` (up to 1,000 characters). The reason stays out of the server log. If the DM fails, the admin receives a private warning and the undo still stands.
+
 Undo works for automatic and manual awards recorded after the update and before the next monthly points reset. If a later submission or edit changed the same activity, the bot leaves everything unchanged. For multiple corrections to the same activity, undo the newest submission first. The original Discord message stays in place and can be awarded again.
 
 ## Running your own copy
