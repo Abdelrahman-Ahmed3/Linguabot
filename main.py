@@ -30,6 +30,7 @@ prefix = "prod_" if environment == "prod" else ""
 users_collection = prefix + "users"
 config_collection = prefix + "config"
 threads_collection = prefix + "thread_submissions"
+awards_collection = prefix + "submission_awards"
 
 token = os.getenv("DISCORD_TOKEN")
 firebase_creds_string = os.getenv("FIREBASE_CREDS")
@@ -437,8 +438,7 @@ def has_voice_message(message: discord.Message) -> bool:
         for attachment in message.attachments
     )
 
-async def fetch_submission_message(message_link: str) -> discord.Message:
-    """Fetch the original message without running any commands contained in it."""
+def submission_ids(message_link):
     link = urlsplit(message_link.strip().strip("<>"))
     parts = link.path.rstrip("/").split("/")
     discord_hosts = {
@@ -451,8 +451,12 @@ async def fetch_submission_message(message_link: str) -> discord.Message:
     if not all(part.isdecimal() for part in parts[2:]):
         raise ValueError("The link must point to a message in a server.")
 
-    channel_id = int(parts[3])
-    message_id = int(parts[4])
+    return tuple(map(int, parts[2:]))
+
+
+async def fetch_submission_message(message_link: str) -> discord.Message:
+    """Fetch the original message without running any commands contained in it."""
+    _, channel_id, message_id = submission_ids(message_link)
     channel = bot.get_channel(channel_id)
     if channel is None:
         channel = await bot.fetch_channel(channel_id)
@@ -466,8 +470,43 @@ def is_thread_claimed(channel_id: int) -> bool:
     return db.collection(threads_collection).document(str(channel_id)).get().exists
 
 
+def record_award(transaction, message, data, points, emoji, fields, claim_id=None):
+    """Group all rewards for a message, including both parts of a dictation."""
+    ref = db.collection(awards_collection).document(str(message.id))
+    epoch = data.get('points_epoch', 0)
+    receipt = ref.get(transaction=transaction).to_dict()
+    if not receipt or receipt['epoch'] != epoch:
+        receipt = dict(user_id=message.author.id, guild_id=message.guild.id,
+                       channel_id=message.channel.id, epoch=epoch, points=0,
+                       emojis=[], before={}, after={})
+    if claim_id:
+        receipt['claim_id'] = claim_id
+        fields['latest_task_id'] = message.id
+    else:
+        for field in list(fields):
+            fields[field + '_owner'] = message.id
+    for key, value in fields.items():
+        if key in receipt['after'] and data.get(key) != receipt['after'][key]:
+            raise ValueError("This message already earned a reward before a later activity change.")
+        receipt['before'].setdefault(key, data.get(key))
+        receipt['after'][key] = value
+    receipt['points'] += points
+    if emoji not in receipt['emojis']:
+        receipt['emojis'].append(emoji)
+    transaction.set(ref, receipt)
+
+
 @firestore.transactional
-def award_forum_task(transaction, user_ref, thread_ref, claim, reward_units, on_date, base_points=worksheet_points):
+def award_activity(transaction, message, points, emoji, **fields):
+    user_ref = db.collection(users_collection).document(str(message.author.id))
+    data = user_ref.get(transaction=transaction).to_dict() or {}
+    record_award(transaction, message, data, points, emoji, fields)
+    transaction.update(user_ref, dict(fields, points=firestore.Increment(points)))
+    return points_summary(points, data.get('points', 0) + points)
+
+
+@firestore.transactional
+def award_forum_task(transaction, user_ref, thread_ref, claim, reward_units, on_date, message, emojis, base_points=worksheet_points):
     # Read before writing. Firestore retries this function if another update
     # changes either document. Keep Discord messages outside this function.
     claimed = thread_ref.get(transaction=transaction)
@@ -481,8 +520,11 @@ def award_forum_task(transaction, user_ref, thread_ref, claim, reward_units, on_
     state, events, bonus_streak = record_task(data, on_date)
     points_per_reward = int(base_points * (1 + bonus_streak * weekly_bonuspercent / 100))
     points = reward_units * points_per_reward
-    changes = missing_user_defaults(data)
-    changes.update(state)
+    changes = state.copy()
+    claim['message_id'] = message.id
+    previous = {**data, **normalize_streak(data, on_date)}
+    record_award(transaction, message, previous, points, emojis[bonus_streak], changes, thread_ref.id)
+    changes.update(missing_user_defaults(data))
     changes['points'] = firestore.Increment(points)
     # The points, streak, shield and thread claim either all save, or none do.
     transaction.set(user_ref, changes, merge=True)
@@ -577,7 +619,7 @@ async def handle_writing(message:discord.Message, user_data: dict, points:int = 
                 if not alone:
                     return points
                 return await reward_forum_task(message, tag, 1)
-            summary = change_points(message.author, points, last_writing_date=str(today()))
+            summary = award_activity(db.transaction(), message, points, emoji, last_writing_date=str(today()))
             await message.add_reaction(emoji)
             sorted_data = await update_leaderboard()
             activity = f"🎉 {tag.title()} Completed" if tag else "📝 Writing Completed"
@@ -594,7 +636,7 @@ async def handle_writing(message:discord.Message, user_data: dict, points:int = 
                         if not alone:
                             return points
                         return await reward_forum_task(message, tag, 1)
-                    summary = change_points(message.author, points, last_writing_date=str(today()))
+                    summary = award_activity(db.transaction(), message, points, emoji, last_writing_date=str(today()))
                     await message.add_reaction(emoji)  # adds the text points emoji
                     sorted_data = await update_leaderboard()
                     activity = f"🎉 {tag.title()} Completed" if tag else "🖼️ Image Submission Completed"
@@ -625,7 +667,7 @@ async def handle_speaking(message:discord.Message, user_data: dict, points:int =
                     if not alone:
                         return points
                     return await reward_forum_task(message, tag, 1)
-                summary = change_points(message.author, points, last_speaking_date=str(today()))
+                summary = award_activity(db.transaction(), message, points, emoji, last_speaking_date=str(today()))
                 await message.add_reaction(emoji)  # adds the voice points emoji
                 sorted_data = await update_leaderboard()
                 activity = f"🎉 {tag.title()} Completed" if tag else "🎤 Speaking Completed"
@@ -689,7 +731,7 @@ async def handle_dictation(message:discord.Message, admin_approved:bool = False)
             admin_approved
             or voice_attachment.duration >= min_dictation_voice_length
     ):
-        summary = change_points(message.author, voice_points)
+        summary = award_activity(db.transaction(), message, voice_points, voice_points_emoji)
         awarded_points += voice_points
         await message.add_reaction(voice_points_emoji)
         sorted_data = await update_leaderboard()
@@ -699,7 +741,7 @@ async def handle_dictation(message:discord.Message, admin_approved:bool = False)
 
     if ((len(message.content) >= min_dictation_length or admin_approved)
             and not (admin_approved and has_voice_message(message))): # Skip writing rewards for admin-approved voice submissions.
-        summary = change_points(message.author, text_points, last_writing_date=str(today()))
+        summary = award_activity(db.transaction(), message, text_points, text_points_emoji, last_writing_date=str(today()))
         awarded_points += text_points
         await message.add_reaction(text_points_emoji)
         sorted_data = await update_leaderboard()
@@ -709,14 +751,14 @@ async def handle_dictation(message:discord.Message, admin_approved:bool = False)
     return awarded_points
 
 async def handle_vip_question(message:discord.Message):
-    summary = change_points(message.author, vip_question_points)
+    summary = award_activity(db.transaction(), message, vip_question_points, vip_question_emoji)
     await message.add_reaction(vip_question_emoji)
     await update_leaderboard()
     await log(f"{message.author.mention} submitted a vip question in {message.channel.mention}. {summary}")
     return vip_question_points
 
 async def handle_phrase_of_the_week(message:discord.Message):
-    summary = change_points(message.author, phrase_of_the_week_points)
+    summary = award_activity(db.transaction(), message, phrase_of_the_week_points, phrase_of_the_week_emoji)
     await message.add_reaction(phrase_of_the_week_emoji)
     await update_leaderboard()
     await log(f"{message.author.mention} submitted a message in {message.channel.mention}. {summary}")
@@ -724,7 +766,7 @@ async def handle_phrase_of_the_week(message:discord.Message):
 
 
 async def handle_recommendation(message:discord.Message):
-    summary = change_points(message.author, recommendation_points)
+    summary = award_activity(db.transaction(), message, recommendation_points, recommendation_emoji)
     await message.add_reaction(recommendation_emoji)
     await update_leaderboard()
     await log(f"{message.author.mention} posted a recommendation in {message.channel.mention}. {summary}")
@@ -751,7 +793,7 @@ async def reward_forum_task(message, tag, reward_units, base_points=worksheet_po
         claim_id = str(message.channel.id)
     thread_ref = db.collection(threads_collection).document(claim_id)
     result = award_forum_task(db.transaction(), user_ref, thread_ref, claim,
-                              reward_units, award_date, base_points)
+                              reward_units, award_date, message, emoji, base_points)
     if result is None:
         return 0
     await message.add_reaction(emoji[result['bonus_streak']])
@@ -1109,6 +1151,71 @@ async def reset_date(interaction: discord.Interaction, user: discord.Member, dat
     await log(f"{date.name} was reset for {user.mention} by {interaction.user.mention}")
 
 
+@firestore.transactional
+def reverse_submission(transaction, guild_id, channel_id, message_id):
+    ref = db.collection(awards_collection).document(str(message_id))
+    receipt = ref.get(transaction=transaction).to_dict()
+    if not receipt or receipt['guild_id'] != guild_id or receipt['channel_id'] != channel_id:
+        raise ValueError("No recorded reward for this link. It may already be undone or predate undo tracking.")
+    user_ref = db.collection(users_collection).document(str(receipt['user_id']))
+    data = user_ref.get(transaction=transaction).to_dict()
+    if not data or data.get('points_epoch', 0) != receipt['epoch']:
+        raise ValueError("The user's points have been reset. No changes made.")
+    for key, value in receipt['after'].items():
+        if key != 'streak_last_reminder_key' and data.get(key) != value:
+            raise ValueError("A later submission or edit changed this activity. No changes made.")
+
+    changes = receipt['before'].copy()
+    if 'claim_id' in receipt:
+        claim_ref = db.collection(threads_collection).document(receipt['claim_id'])
+        claim = claim_ref.get(transaction=transaction).to_dict() or {}
+        if claim.get('message_id') != message_id or claim.get('user_id') != receipt['user_id']:
+            raise ValueError("The forum claim has changed. No changes made.")
+        state, _ = advance_streak(changes, today())
+        changes.update(state)
+        transaction.delete(claim_ref)
+    changes['points'] = firestore.Increment(-receipt['points'])
+    transaction.update(user_ref, changes)
+    transaction.delete(ref)
+    return receipt
+
+
+@bot.tree.command(name="undo_submission", description="Reverse all rewards for a submission by message link", guild=get_guild())
+@discord.app_commands.checks.has_permissions(administrator=True)
+async def undo_submission(interaction: discord.Interaction, message_link: str):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        guild_id, channel_id, message_id = submission_ids(message_link)
+        if interaction.guild is None or guild_id != interaction.guild.id:
+            raise ValueError("Choose a message from the server where you ran this command.")
+        receipt = reverse_submission(db.transaction(), guild_id, channel_id, message_id)
+    except ValueError as exc:
+        await interaction.followup.send(str(exc), ephemeral=True)
+        return
+    except Exception:
+        logging.exception("Submission undo failed")
+        await interaction.followup.send("Could not confirm the undo. Try the same link again.", ephemeral=True)
+        return
+
+    summary = f"Undid submission for <@{receipt['user_id']}>. Removed **{receipt['points']}** points."
+    warnings = []
+    try:
+        message = await fetch_submission_message(message_link)
+        for emoji in receipt['emojis']:
+            await message.remove_reaction(emoji, bot.user)
+    except discord.NotFound:
+        pass
+    except (discord.HTTPException, ValueError):
+        warnings.append("Could not clear the reward reactions.")
+    try:
+        await update_leaderboard()
+    except Exception:
+        logging.exception("Leaderboard refresh failed after undo")
+        warnings.append("Run /leaderboard to refresh the standings.")
+    await interaction.followup.send(" ".join([summary, *warnings]), ephemeral=True)
+    await log(f"{interaction.user.mention} reversed https://discord.com/channels/{guild_id}/{channel_id}/{message_id}. {summary}")
+
+
 @bot.tree.command(name="award_submission", description="Award the submission of a certain user", guild=get_guild())
 @discord.app_commands.checks.has_permissions(administrator=True)
 @app_commands.choices(task_type=[
@@ -1313,7 +1420,9 @@ async def monthly_leaderboard():
 
     all_users = db.collection(users_collection).get()
     for user in all_users:
-        db.collection(users_collection).document(user.id).update({'points': 0})
+        db.collection(users_collection).document(user.id).update({
+            'points': 0, 'points_epoch': firestore.Increment(1),
+        })
     await log(f"Monthly leaderboard for {previous_month.strftime('%B %Y')} sent, and all the points are reset! ")
     await update_leaderboard()
 

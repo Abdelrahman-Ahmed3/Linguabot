@@ -18,7 +18,7 @@ def load_functions(namespace):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     names = {
         "load_config", "check_user", "initialize_user", "missing_user_defaults", "configure", "handle_phrase_of_the_week",
-        "on_message", "award_submission", "change_points", "points_summary",
+        "on_message", "award_submission", "award_activity", "record_award", "points_summary",
     }
     nodes = []
     for node in tree.body:
@@ -45,10 +45,13 @@ class PhraseOfTheWeekTests(unittest.IsolatedAsyncioTestCase):
             "first_worksheet_thisWeek_date": "2000-01-01",
             "last_writing_date": "2000-01-01", "last_speaking_date": "2000-01-01",
         }
+        self.db.collection.side_effect = lambda name: self.db.collection.return_value if name != "submission_awards" else self.awards
+        self.awards = MagicMock()
+        self.awards.document.return_value.get.return_value.to_dict.return_value = None
         self.bot = SimpleNamespace(user=object(), process_commands=AsyncMock())
         self.ns = {
             "discord": discord, "Choice": Choice, "db": self.db,
-            "config": self.config, "config_collection": "config", "users_collection": "users",
+            "config": self.config, "config_collection": "config", "users_collection": "users", "awards_collection": "submission_awards",
             "environment": "dev", "bot": self.bot,
             "normalize_streak": normalize_streak, "today": lambda: date(2026, 10, 1),
             "firestore": SimpleNamespace(Increment=lambda amount: ("increment", amount)),
@@ -61,17 +64,17 @@ class PhraseOfTheWeekTests(unittest.IsolatedAsyncioTestCase):
         load_functions(self.ns)
         self.message = SimpleNamespace(
             author=SimpleNamespace(id=42, mention="<@42>"), channel=SimpleNamespace(id=20, mention="<#20>"),
-            guild=SimpleNamespace(id=1), attachments=[], add_reaction=AsyncMock(),
+            id=30, guild=SimpleNamespace(id=1), attachments=[], add_reaction=AsyncMock(),
             jump_url="https://discord.com/channels/1/20/30",
         )
 
     async def test_automatic_submission_awards_five_points(self):
-        self.doc.update.return_value.transform_results = [SimpleNamespace(integer_value=15)]
+        self.doc.get.return_value.to_dict.return_value["points"] = 10
         await self.ns["on_message"](self.message)
         self.assertIn("5 points awarded. Was 10, now 15.", self.ns["log"].call_args.args[0])
-        self.db.collection.assert_called_with("users")
+        self.db.collection.assert_any_call("users")
         self.db.collection.return_value.document.assert_called_with("42")
-        self.doc.update.assert_called_once_with({"points": ("increment", 5)})
+        self.db.transaction.return_value.update.assert_called_once_with(self.doc, {"points": ("increment", 5)})
         self.message.add_reaction.assert_awaited_once_with("⭐")
         self.ns["update_leaderboard"].assert_awaited_once()
         self.bot.process_commands.assert_awaited_once_with(self.message)
@@ -80,7 +83,7 @@ class PhraseOfTheWeekTests(unittest.IsolatedAsyncioTestCase):
         self.message.channel.id = 21
         await self.ns["on_message"](self.message)
         self.ns["handle_writing"].assert_awaited_once()
-        self.doc.update.assert_not_called()
+        self.db.transaction.return_value.update.assert_not_called()
         self.bot.process_commands.assert_awaited_once()
 
     async def test_unconfigured_phrase_channel_does_not_break_existing_channels(self):
@@ -93,7 +96,7 @@ class PhraseOfTheWeekTests(unittest.IsolatedAsyncioTestCase):
     async def test_untracked_channel_does_not_award_points(self):
         self.message.channel.id = 99
         await self.ns["on_message"](self.message)
-        self.doc.update.assert_not_called()
+        self.db.transaction.return_value.update.assert_not_called()
         self.bot.process_commands.assert_awaited_once()
 
     async def test_admin_and_bot_messages_are_excluded(self):
@@ -102,7 +105,7 @@ class PhraseOfTheWeekTests(unittest.IsolatedAsyncioTestCase):
             await self.ns["on_message"](self.message)
         self.message.author = self.bot.user
         await self.ns["on_message"](self.message)
-        self.doc.update.assert_not_called()
+        self.db.transaction.return_value.update.assert_not_called()
         self.ns["update_leaderboard"].assert_not_awaited()
 
     async def test_first_submission_creates_user_before_reward(self):
@@ -110,9 +113,9 @@ class PhraseOfTheWeekTests(unittest.IsolatedAsyncioTestCase):
         self.doc.get.return_value.to_dict.return_value = None
         await self.ns["on_message"](self.message)
         transaction = self.db.transaction.return_value
-        transaction.set.assert_called_once()
-        self.assertEqual(transaction.set.call_args.args[1]["points"], 0)
-        self.doc.update.assert_called_once_with({"points": ("increment", 5)})
+        self.assertEqual(transaction.set.call_count, 2)
+        self.assertEqual(transaction.set.call_args_list[0].args[1]["points"], 0)
+        self.db.transaction.return_value.update.assert_called_once_with(self.doc, {"points": ("increment", 5)})
 
     async def test_admin_manual_submission_awards_five_points(self):
         self.ns["fetch_submission_message"].return_value = self.message
@@ -124,7 +127,7 @@ class PhraseOfTheWeekTests(unittest.IsolatedAsyncioTestCase):
             interaction, self.message.jump_url,
             Choice(name="Phrase Of The Week", value="phrase_of_the_week"),
         )
-        self.doc.update.assert_called_once_with({"points": ("increment", 5)})
+        self.db.transaction.return_value.update.assert_called_once_with(self.doc, {"points": ("increment", 5)})
         self.assertIn("Awarded **5** points", interaction.followup.send.call_args.args[0])
 
     async def test_configuration_saves_and_loads_phrase_channel(self):

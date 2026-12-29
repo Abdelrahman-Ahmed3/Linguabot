@@ -88,6 +88,9 @@ These commands require Discord Administrator permission. Members earn points thr
 | `/set_streak` | Sets the streak count; zero clears its dates and shield. Starting an inactive streak marks today's period complete. |
 | `/reset_date` | Resets a user's saved daily writing or speaking activity date. Use `/set_streak_field` for streak dates. |
 | `/award_submission` | For a Forum Task outside the task forum, select `forum_task_type` too. Inside the forum, the post's tags determine the reward. Each outside message or forum thread can earn a forum reward once. |
+| `/undo_submission` | Admins can paste the original message link to reverse all recorded rewards for that message, including bonuses. The bot restores affected daily dates, streaks and shields, releases the forum claim, removes reward reactions and refreshes the leaderboard. |
+
+Undo works for automatic and manual awards recorded after the update and before the next monthly points reset. If a later submission or edit changed the same activity, the bot leaves everything unchanged. For multiple corrections to the same activity, undo the newest submission first. The original Discord message stays in place and can be awarded again.
 
 ## Running your own copy
 

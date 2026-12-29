@@ -31,8 +31,8 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
     async def test_each_post_earns_five_points(self):
         for _ in range(2):
             await self.ns["on_message"](self.message)
-        self.assertEqual(self.doc.update.call_count, 2)
-        self.doc.update.assert_called_with({"points": ("increment", 5)})
+        self.assertEqual(self.db.transaction.return_value.update.call_count, 2)
+        self.db.transaction.return_value.update.assert_called_with(self.doc, {"points": ("increment", 5)})
         self.message.add_reaction.assert_awaited_with("⭐")
         self.assertEqual(self.ns["update_leaderboard"].await_count, 2)
         self.ns["handle_writing"].assert_not_awaited()
@@ -40,7 +40,7 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
     async def test_unconfigured_channel_does_not_award_points(self):
         self.config.pop("recommendations_channel_id")
         await self.ns["on_message"](self.message)
-        self.doc.update.assert_not_called()
+        self.db.transaction.return_value.update.assert_not_called()
         self.bot.process_commands.assert_awaited_once_with(self.message)
 
     async def test_admins_and_bot_are_excluded(self):
@@ -49,13 +49,13 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
             await self.ns["on_message"](self.message)
         self.message.author = self.bot.user
         await self.ns["on_message"](self.message)
-        self.doc.update.assert_not_called()
+        self.db.transaction.return_value.update.assert_not_called()
 
     async def test_new_user_initialized_before_reward(self):
         self.doc.get.return_value.to_dict.return_value = None
         await self.ns["on_message"](self.message)
-        self.db.transaction.return_value.set.assert_called_once()
-        self.doc.update.assert_called_once_with({"points": ("increment", 5)})
+        self.assertEqual(self.db.transaction.return_value.set.call_count, 2)
+        self.db.transaction.return_value.update.assert_called_once_with(self.doc, {"points": ("increment", 5)})
 
     async def test_manual_award(self):
         self.ns["fetch_submission_message"].return_value = self.message
@@ -66,7 +66,7 @@ class RecommendationTests(unittest.IsolatedAsyncioTestCase):
         await self.ns["award_submission"](
             interaction, self.message.jump_url, Choice(name="Recommendation", value="recommendation"),
         )
-        self.doc.update.assert_called_once_with({"points": ("increment", 5)})
+        self.db.transaction.return_value.update.assert_called_once_with(self.doc, {"points": ("increment", 5)})
         self.assertIn("Awarded **5** points", interaction.followup.send.call_args.args[0])
 
     async def test_configure_saves_channel_and_preserves_it_when_omitted(self):

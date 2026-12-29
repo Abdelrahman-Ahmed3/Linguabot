@@ -5,6 +5,7 @@ The substitute stages writes and can simulate a conflicting transaction retry.
 """
 
 import ast
+from urllib.parse import urlsplit
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -45,11 +46,20 @@ class FakeTransaction:
     def set(self, reference, fields, merge=False):
         self.writes.append((reference.key, deepcopy(fields), merge))
 
+    def update(self, reference, fields):
+        self.set(reference, fields, merge=True)
+
+    def delete(self, reference):
+        self.writes.append((reference.key, None, False))
+
     def create(self, reference, fields):
         self.writes.append((reference.key, deepcopy(fields), False))
 
     def commit(self):
         for key, fields, merge in self.writes:
+            if fields is None:
+                del self.database.records[key]
+                continue
             record = {}
             if merge:
                 record.update(self.database.records.get(key, {}))
@@ -103,7 +113,7 @@ def load_bot_functions(database):
     namespace.update({
         'discord': discord, 'Choice': Choice, 'date': date, 'datetime': datetime,
         'time': time, 'timedelta': timedelta, 'timezone': timezone,
-        'db': database, 'users_collection': 'users', 'threads_collection': 'thread_submissions',
+        'db': database, 'awards_collection': 'submission_awards', 'urlsplit': urlsplit, 'users_collection': 'users', 'threads_collection': 'thread_submissions',
         'config': {'task_forum_id': 100, 'admin1': 10, 'admin2': 11},
         'text_points': 10, 'voice_points': 15, 'worksheet_points': 20,
         'text_points_emoji': 'text', 'voice_points_emoji': 'voice', 'weekly_bonuspercent': 10,
@@ -159,7 +169,8 @@ class BotStreakTests(unittest.IsolatedAsyncioTestCase):
                                                is_voice_message=lambda: voice))
         if text is None:
             text = 'x' * 100
-        return SimpleNamespace(channel=channel, content=text, attachments=attachments,
+        return SimpleNamespace(id=identifier + 1000, guild=SimpleNamespace(id=1), remove_reaction=AsyncMock(),
+                               channel=channel, content=text, attachments=attachments,
                                author=SimpleNamespace(id=42, name='Learner', mention='<@42>'),
                                add_reaction=AsyncMock())
 
@@ -169,6 +180,63 @@ class BotStreakTests(unittest.IsolatedAsyncioTestCase):
 
     def refresh(self, number):
         return self.bot['refresh_streak'](self.db.transaction(), self.user_ref, date(2026, 10, number))
+
+    def undo(self, identifier):
+        return self.bot['reverse_submission'](self.db.transaction(), 1, identifier, identifier + 1000)
+
+    async def test_undo_forum_bonus_preserves_manual_points_and_allows_reaward(self):
+        await self.award(1, 200)
+        self.assertEqual(await self.award(2, 201), 22)
+        self.bot['change_points'](self.message().author, 7)
+        self.db.retry_once = True
+        self.undo(201)
+        data = self.db.records['users/42']
+        self.assertEqual(data['points'], 27)
+        self.assertEqual(data['streak_shields'], 0)
+        self.assertEqual(data[streaks.LAST_TASK], '2026-10-01')
+        self.assertNotIn('thread_submissions/201', self.db.records)
+        with self.assertRaises(ValueError):
+            self.undo(201)
+        self.assertEqual(await self.award(2, 201), 22)
+
+    async def test_undo_rejects_later_forum_award_and_reset(self):
+        await self.award(1, 200)
+        await self.award(1, 201)
+        with self.assertRaisesRegex(ValueError, 'later submission'):
+            self.undo(200)
+        self.user_ref.update({'points': 0, 'points_epoch': 1})
+        with self.assertRaisesRegex(ValueError, 'reset'):
+            self.undo(201)
+        self.assertEqual(self.db.records['users/42']['points'], 0)
+        self.assertIn('thread_submissions/201', self.db.records)
+
+    async def test_undo_dictation_by_link_removes_both_rewards(self):
+        self.bot.update(min_dictation_voice_length=5, min_dictation_length=10)
+        message = self.message(200, voice=True)
+        self.db.records['users/42'] = {'points': 12, 'last_writing_date': '2026-09-10'}
+        self.assertEqual(await self.bot['handle_dictation'](message), 25)
+        self.bot['fetch_submission_message'] = AsyncMock(return_value=message)
+        interaction = MagicMock(guild=message.guild, response=AsyncMock(), followup=AsyncMock())
+        undo = self.bot['undo_submission']
+        for invalid in ['https://discord.com/channels/2/200/1200', 'https://discord.com/channels/1/201/1200']:
+            await undo(interaction, invalid)
+            self.assertEqual(self.db.records['users/42']['points'], 37)
+        self.bot['update_leaderboard'].reset_mock()
+        await undo(interaction, 'https://discord.com/channels/1/200/1200')
+        self.assertEqual(self.db.records['users/42']['points'], 12)
+        self.assertEqual(self.db.records['users/42']['last_writing_date'], '2026-09-10')
+        self.assertEqual(message.remove_reaction.await_count, 2)
+        self.bot['update_leaderboard'].assert_awaited_once()
+        self.assertIn('25', interaction.followup.send.call_args.args[0])
+
+    async def test_undo_speaking_reopens_daily_slot(self):
+        message = self.message(200, voice=True)
+        data = await self.bot['check_user'](message)
+        await self.bot['handle_speaking'](message, data)
+        self.undo(200)
+        data = self.db.records['users/42']
+        self.assertEqual(data['last_speaking_date'], '2000-01-01')
+        self.assertEqual(await self.bot['handle_speaking'](message, data), 15)
 
     async def test_points_streak_and_claim_save_together(self):
         self.assertEqual(await self.award(1, 200), 20)
