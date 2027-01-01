@@ -1,5 +1,7 @@
 # LinguaBot
 
+Built by [Abdelrahman Ahmed](https://abdoahmed.com/).
+
 LinguaBot is a Discord bot I made to help increase activity in the [Linguazad community](https://linguazad.com/). It tracks points and adds some friendly competition to make learning feel more like a game.
 
 It has streaks for weekly tasks, sort of like Duolingo, but weekly instead of daily. I wanted people to have a reason to keep coming back without feeling like they have to show up every single day. I think a daily streak could end up being demotivating.
